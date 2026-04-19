@@ -5,31 +5,97 @@ permissions:
   packages: write
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - "v*.*.*"
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - 'DockerEntrypoint.sh'
+      - 'DockerInit.sh'
+      - 'docker-compose.yml'
+      - 'config/version'
+      - '.github/workflows/docker.yml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Base version override (e.g., 2.8.11). Leave empty to auto-detect from config/version.'
+        required: false
+        default: ''
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build:
+  determine-version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Determine version
+        id: version
+        run: |
+          # Step 1: Determine base version
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            BASE_VERSION="${{ github.event.inputs.version }}"
+            echo "Using manually provided version: $BASE_VERSION"
+          else
+            BASE_VERSION=$(cat config/version | tr -d '[:space:]')
+            echo "Auto-detected version from config/version: $BASE_VERSION"
+          fi
+
+          if [[ -z "$BASE_VERSION" ]]; then
+            echo "::error::Could not determine base version from config/version or input."
+            exit 1
+          fi
+
+          # Step 2: Find the highest revision already pushed for this exact base version
+          TAGS=$(skopeo list-tags docker://ghcr.io/${{ github.repository }} 2>/dev/null | jq -r '.Tags[]?' || echo "")
+          if [[ -z "$TAGS" ]]; then
+            echo "No existing tags found (new image or skopeo failed). Starting from r1."
+          else
+            echo "All tags found:"
+            echo "$TAGS"
+          fi
+
+          # Escape dots in version for safe regex matching (e.g., 2.8.11 -> 2\.8\.11)
+          ESCAPED_VERSION="${BASE_VERSION//./\\.}"
+
+          HIGHEST_REV=0
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            if [[ $tag =~ ^${ESCAPED_VERSION}r([0-9]+)$ ]]; then
+              REV=${BASH_REMATCH[1]}
+              echo "  Matched: $tag  (r$REV)"
+              if [[ $REV -gt $HIGHEST_REV ]]; then
+                HIGHEST_REV=$REV
+              fi
+            fi
+          done <<< "$TAGS"
+
+          # Step 3: Next revision = highest + 1 (per-version; restarts at r1 on new version)
+          NEXT_REV=$((HIGHEST_REV + 1))
+          NEW_VERSION="${BASE_VERSION}r${NEXT_REV}"
+
+          echo "========================================"
+          echo "Base version : $BASE_VERSION"
+          echo "Previous rev : r${HIGHEST_REV} (0 = first build for this version)"
+          echo "Next version : $NEW_VERSION"
+          echo "========================================"
+
+          echo "version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: determine-version
 
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: true
-
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: |
-            hsanaeii/3x-ui
-            ghcr.io/mhsanaei/3x-ui
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=semver,pattern={{version}}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -52,6 +118,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            hsanaeii/3x-ui
+            ghcr.io/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ needs.determine-version.outputs.version }}
+            type=raw,value=latest
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
         with:
@@ -60,3 +137,16 @@ jobs:
           platforms: linux/amd64,linux/arm64/v8,linux/arm/v7,linux/arm/v6,linux/386
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Image (Docker Hub)** | \`hsanaeii/3x-ui\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Image (GHCR)** | \`ghcr.io/${{ env.IMAGE_NAME }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Version** | \`${{ needs.determine-version.outputs.version }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Tags** | \`${{ needs.determine-version.outputs.version }}\`, \`latest\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Platforms** | \`linux/amd64, linux/arm64/v8, linux/arm/v7, linux/arm/v6, linux/386\` |" >> $GITHUB_STEP_SUMMARY
